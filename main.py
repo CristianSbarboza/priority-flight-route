@@ -1,275 +1,448 @@
 import eel
-import folium
 import math
 import heapq
 import pandas as pd
-from collections import defaultdict
 import os
+import random
 import json
-
-# Imports de Machine Learning (Mantidos)
+import string
+import datetime
+from collections import defaultdict, Counter
 from sklearn.ensemble import RandomForestRegressor
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import mean_absolute_error
 
-# --- CONSTANTES E CONFIGURAÇÕES ---
-# Inicializa o Eel apontando para a pasta web
+# --- CONSTANTES ---
 eel.init('web')
-
 VELOCIDADE_CRUZEIRO_KMH = 850
-TEMPO_FIXO_POR_ESCALA_HORAS = 3
-ARQUIVO_LOG_ROTAS = 'database/route_log.csv'
-ARQUIVO_ROTAS_CUSTOMIZADAS = "database/custom_routes.txt"
-NUMERO_DE_ROTAS_PARA_MOSTRAR = 5 
+TEMPO_ESCALA_H = 3
+MAX_PINOS_MAPA = 500
+LOG_FILE = 'Database/route_log.csv'
 
-# Variáveis globais para dados carregados
-global_aeroportos = {}
-global_grafo = {}
-global_iata_to_id = {}
-global_ml_model = None
+# --- ESTADO GLOBAL ---
+LAST_CALCULATED_ROUTES = []
+LAST_OID = None
 
-# --- Funções de Cálculo e Dijkstra (MANTIDAS IGUAIS AO SEU SCRIPT) ---
-def haversine(lat1, lon1, lat2, lon2):
-    R = 6371.0
-    lat1_rad, lon1_rad, lat2_rad, lon2_rad = map(math.radians, [lat1, lon1, lat2, lon2])
-    dlon = lon2_rad - lon1_rad
-    dlat = lat2_rad - lat1_rad
-    a = math.sin(dlat / 2)**2 + math.cos(lat1_rad) * math.cos(lat2_rad) * math.sin(dlon / 2)**2
-    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-    return R * c
+class UserManager:
+    def __init__(self):
+        self.users = {}
+        self.load_env_users()
 
-def calcular_tempo_viagem(distancia_km, rota_ids):
-    if not rota_ids or distancia_km == float('inf'):
-        return 0, 0, 0, 0
-    tempo_de_voo_horas = distancia_km / VELOCIDADE_CRUZEIRO_KMH
-    numero_escalas = len(rota_ids) - 2
-    if numero_escalas < 0: numero_escalas = 0
-    tempo_de_escala_horas = numero_escalas * TEMPO_FIXO_POR_ESCALA_HORAS
-    tempo_total_horas = tempo_de_voo_horas + tempo_de_escala_horas
-    horas_totais = int(tempo_total_horas)
-    minutos_totais = int((tempo_total_horas - horas_totais) * 60)
-    return tempo_total_horas, horas_totais, minutos_totais, numero_escalas
-
-def dijkstra(graph, start_node, end_node, all_nodes, forbidden_nodes=None, forbidden_edges=None):
-    if forbidden_nodes is None: forbidden_nodes = set()
-    if forbidden_edges is None: forbidden_edges = set()
-    distances = {node: float('inf') for node in all_nodes}
-    if start_node not in distances: return float('inf'), []
-    distances[start_node] = 0
-    previous_nodes = {node: None for node in all_nodes}
-    priority_queue = [(0, start_node)]
-    
-    while priority_queue:
-        current_distance, current_node = heapq.heappop(priority_queue)
-        if current_node in forbidden_nodes and current_node != end_node: continue
-        if current_distance > distances[current_node]: continue
-        if current_node == end_node: break
-        
-        if current_node in graph:
-            for neighbor, weight in graph[current_node].items():
-                if neighbor in forbidden_nodes and neighbor != end_node: continue
-                if (current_node, neighbor) in forbidden_edges: continue
-                distance = current_distance + weight
-                if distance < distances[neighbor]:
-                    distances[neighbor] = distance
-                    previous_nodes[neighbor] = current_node
-                    heapq.heappush(priority_queue, (distance, neighbor))
-    
-    path = []
-    current = end_node
-    while current is not None:
-        path.append(current)
-        if current not in previous_nodes: return float('inf'), []
-        current = previous_nodes.get(current)
-    if not path or path[-1] != start_node: return float('inf'), []
-    path = path[::-1]
-    return distances[end_node], path
-
-# --- Load Data e ML (MANTIDAS MAS ADAPTADAS PARA RETORNO) ---
-def load_data_and_graph():
-    # (Sua lógica de carregamento original aqui - Resumida para brevidade, mas use a sua completa)
-    print("Carregando dados globais...")
-    col_airports = [0, 1, 2, 3, 4, 6, 7]
-    col_names_airports = ['id', 'name', 'city', 'country', 'iata', 'lat', 'lon']
-    try:
-        df_airports = pd.read_csv('database/airports.dat', header=None, usecols=col_airports, names=col_names_airports, encoding='utf-8')
-        df_airports = df_airports.replace({'\\N': pd.NA}).dropna()
-        aeroportos_data = {}
-        iata_to_id = {}
-        for _, row in df_airports.iterrows():
-            try:
-                airport_id = int(row['id'])
-                iata_code = str(row['iata']).upper()
-                aeroportos_data[airport_id] = (float(row['lat']), float(row['lon']), row['name'], iata_code)
-                iata_to_id[iata_code] = airport_id
-            except ValueError: continue
-    except Exception as e:
-        print(f"Erro Airports: {e}")
-        return {}, {}, {}
-
-    grafo = defaultdict(dict)
-    try:
-        df_routes = pd.read_csv('database/routes.dat', header=None, usecols=[2,3,4,5], names=['source_iata', 'source_id', 'dest_iata', 'dest_id'], encoding='utf-8')
-        df_routes = df_routes.replace({'\\N': pd.NA}).dropna()
-        for _, row in df_routes.iterrows():
-            try:
-                s_id, d_id = int(row['source_id']), int(row['dest_id'])
-                if s_id in aeroportos_data and d_id in aeroportos_data:
-                    c_s, c_d = aeroportos_data[s_id], aeroportos_data[d_id]
-                    dist = haversine(c_s[0], c_s[1], c_d[0], c_d[1])
-                    if dist > 0: grafo[s_id][d_id] = dist
-            except: continue
-    except Exception as e: print(f"Erro Routes: {e}")
-    
-    # Carregar rotas customizadas (simplificado)
-    if os.path.exists(ARQUIVO_ROTAS_CUSTOMIZADAS):
+    def load_env_users(self):
         try:
-            df_c = pd.read_csv(ARQUIVO_ROTAS_CUSTOMIZADAS)
-            for _, row in df_c.iterrows():
+            if os.path.exists('.env'):
+                with open('.env', 'r') as f:
+                    for line in f:
+                        if line.startswith("USERS="):
+                            json_str = line.replace("USERS=", "").strip()
+                            self.users = json.loads(json_str)
+                            break
+            print(f"=== USUÁRIOS CARREGADOS: {list(self.users.keys())} ===")
+        except Exception as e:
+            print(f"Erro ao carregar .env: {e}")
+            self.users = {"admin": "admin"}
+
+    def verify(self, u, p):
+        print(f"Login attempt: {u}")
+        return self.users.get(u) == p
+
+class IntelUnit:
+    def __init__(self): self.model=None; self.is_trained=False; self._train_model()
+    def _train_model(self):
+        if not os.path.exists(LOG_FILE): os.makedirs('Database', exist_ok=True); open(LOG_FILE,'w').write("Date,Origin,Dest,Total_Dist,Savings_km\\n"); return
+        try: pd.read_csv(LOG_FILE); self.is_trained=True 
+        except: pass
+    def predict_distance(self, o, d): 
+        return "Calculando..." 
+    def save_learning(self, o, d, dist, sav):
+        try: pd.DataFrame([{'Date':datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),'Origin':o,'Dest':d,'Total_Dist':dist,'Savings_km':sav}]).to_csv(LOG_FILE, mode='a', header=not os.path.exists(LOG_FILE) or os.stat(LOG_FILE).st_size==0, index=False)
+        except: pass
+
+class AeroNet:
+    def __init__(self): self.airports={}; self.iata_map={}; self.base_graph=defaultdict(dict); self.active_graph=defaultdict(dict); self.airport_connectivity=Counter(); self._load_real_data()
+    def _haversine(self, lat1, lon1, lat2, lon2):
+        R=6371.0; lat1,lon1,lat2,lon2 = map(math.radians, [float(lat1), float(lon1), float(lat2), float(lon2)])
+        a = math.sin((lat2-lat1)/2)**2 + math.cos(lat1)*math.cos(lat2)*math.sin((lon2-lon1)/2)**2
+        return R*2*math.atan2(math.sqrt(a), math.sqrt(1-a))
+    def _load_real_data(self):
+        print("--- Carregando Dados ---")
+        try:
+            df = pd.read_csv('Database/airports.dat', header=None, encoding='utf-8', low_memory=False).replace({'\\N':pd.NA}).dropna(subset=[0,4,6,7])
+            for _,r in df.iterrows(): 
+                if len(str(r[4]))==3: self.airports[int(r[0])]=(float(r[6]), float(r[7]), str(r[1]), str(r[4]).upper()); self.iata_map[str(r[4]).upper()]=int(r[0])
+            df_r = pd.read_csv('Database/routes.dat', header=None, encoding='utf-8', low_memory=False).replace({'\\N':pd.NA}).dropna(subset=[3,5])
+            for _,r in df_r.iterrows():
                 try:
-                    s_id, d_id = int(row['source_id']), int(row['dest_id'])
-                    if s_id in aeroportos_data and d_id in aeroportos_data:
-                         c_s, c_d = aeroportos_data[s_id], aeroportos_data[d_id]
-                         dist = haversine(c_s[0], c_s[1], c_d[0], c_d[1])
-                         grafo[s_id][d_id] = dist
+                    s,d=int(r[3]),int(r[5])
+                    if s in self.airports and d in self.airports:
+                        dst = self._haversine(*self.airports[s][:2], *self.airports[d][:2])
+                        if dst>0: self.base_graph[s][d]=dst; self.airport_connectivity[s]+=1; self.airport_connectivity[d]+=1
                 except: continue
-        except: pass
-        
-    return aeroportos_data, grafo, iata_to_id
+        except Exception as e: print(f"Erro Data: {e}")
+        self.reset_weights()
+    def reset_weights(self): self.active_graph=defaultdict(dict); [self.active_graph[u].update(n) for u,n in self.base_graph.items()]
+    def randomize_weather(self): self.active_graph=defaultdict(dict); [self.active_graph[u].update({v:w*random.uniform(0.9,2.5) for v,w in n.items()}) for u,n in self.base_graph.items()]
 
-def formatar_dados_rota(origem_id, destino_id, rank, rota_ids, distancia, aeroportos_data, tipo_rota="Padrão"):
-    # (Mesma lógica do seu script)
-    if not rota_ids or distancia == float('inf'): return None
-    rota_iata_str = " -> ".join([aeroportos_data[id][3] for id in rota_ids])
-    rota_id_str = " -> ".join([str(id) for id in rota_ids])
-    tempo_total_h, horas, minutos, num_escalas = calcular_tempo_viagem(distancia, rota_ids)
-    return {
-        "Route_Rank": rank,
-        "Route_Type": tipo_rota,
-        "Total_Distance_km": round(distancia, 2),
-        "Total_Time_fmt": f"{horas}h {minutos}m",
-        "Num_Stops": num_escalas,
-        "Route_IATA": rota_iata_str,
-        "Route_IDs": rota_id_str # Needed for map
+class FlightComputer:
+    def __init__(self, net): self.net=net
+    def run_dijkstra(self, s, e, f=None):
+        f=f or set(); dists={n:float('inf') for n in self.net.airports}; dists[s]=0; prev={n:None for n in self.net.airports}; pq=[(0,s)]
+        while pq:
+            d,u=heapq.heappop(pq)
+            if d>dists[u]: continue
+            if u==e: break
+            if u in self.net.active_graph:
+                for v,w in self.net.active_graph[u].items():
+                    if (u,v) in f: continue
+                    nd=d+w
+                    if nd<dists[v]: dists[v]=nd; prev[v]=u; heapq.heappush(pq,(nd,v))
+        p=[]; c=e
+        if dists[e]==float('inf'): return float('inf'),[]
+        while c is not None: p.append(c); c=prev[c]
+        return dists[e], p[::-1]
+    def format_route(self, ids, dist, rank, type_str):
+        t = (dist/VELOCIDADE_CRUZEIRO_KMH)+((len(ids)-2 if len(ids)>2 else 0)*TEMPO_ESCALA_H)
+        route_id = f"route_{rank}_{random.randint(1000,9999)}"
+        return {
+            "id": route_id,
+            "Route_Rank":rank, 
+            "Route_Type":type_str,
+            "Total_Distance_km":int(dist), 
+            "Total_Time_fmt":f"{int(t)}h {int((t%1)*60)}m", 
+            "Route_IATA":" ➝ ".join([self.net.airports[i][3] for i in ids]), 
+            "Route_IDs":"->".join(map(str,ids))
+        }
+
+# --- INSTANCIAS ---
+user_manager = UserManager()
+system_net = AeroNet()
+flight_cpu = FlightComputer(system_net)
+intel_unit = IntelUnit()
+
+# --- MAP GENERATOR (DECK.GL GLOBE) ---
+def create_map(center, routes=None, highlight_id=None):
+    # Globe View State
+    view_state = {
+        "latitude": center[0],
+        "longitude": center[1],
+        "zoom": 1.5,
+        "minZoom": 0,
+        "maxZoom": 20
     }
 
-def train_route_model_silent(log_file):
-    # Versão silenciosa para não poluir console
-    if not os.path.exists(log_file): return None
-    try:
-        df = pd.read_csv(log_file).drop_duplicates(subset=['Route_IATA']).dropna()
-        if len(df) < 5: return None
-        X = df[['Origin_Lat', 'Origin_Lon', 'Dest_Lat', 'Dest_Lon', 'Num_Stops']]
-        y = df['Total_Distance_km']
-        model = RandomForestRegressor(n_estimators=50, random_state=42)
-        model.fit(X, y)
-        return model
-    except: return None
+    deck_routes = []
+    deck_airports = []
+    
+    # Colors (RGB)
+    C_MAIN = [0, 229, 255]
+    C_WHITE = [255, 255, 255]
+    C_DIM = [80, 80, 80]
+    PALETTE = [[255, 0, 255], [255, 255, 0], [255, 165, 0]]
 
-# --- FUNÇÃO EXPOSTA AO JAVASCRIPT (EEL) ---
+    if routes:
+        routes_sorted = sorted(routes, key=lambda x: 1 if (highlight_id and x['id'] == highlight_id) else 0)
+        for r in routes_sorted:
+            try:
+                path_ids = r['Route_IDs'].split('->')
+                coords = [system_net.airports[int(i)][:2] for i in path_ids]
+                
+                for i in range(len(coords)-1):
+                    start = [coords[i][1], coords[i][0]] # Lon, Lat
+                    end = [coords[i+1][1], coords[i+1][0]]
+                    
+                    rank = r['Route_Rank']
+                    is_highlighted = (highlight_id and r['id'] == highlight_id)
+                    
+                    if highlight_id:
+                        color = C_WHITE if is_highlighted else C_DIM
+                        width = 5 if is_highlighted else 1
+                    else:
+                        color = C_MAIN if rank == 1 else PALETTE[rank % len(PALETTE)]
+                        width = 3 if rank == 1 else 2
+                    
+                    deck_routes.append({
+                        "from": start, "to": end, "color": color, "width": width,
+                        "tooltip": f"{r['Route_Type']} ({r['Total_Distance_km']}km)"
+                    })
+                    
+                # Start/End Markers
+                deck_airports.append({"coords": [coords[0][1], coords[0][0]], "color": [0, 255, 0], "radius": 30000, "name": "Origin", "code": "ORG"})
+                deck_airports.append({"coords": [coords[-1][1], coords[-1][0]], "color": [255, 0, 0], "radius": 30000, "name": "Dest", "code": "DST"})
+                
+            except: continue
+
+    # Add Hubs
+    hubs = [id for id, _ in system_net.airport_connectivity.most_common(MAX_PINOS_MAPA)]
+    for id in hubs:
+        if id in system_net.airports:
+            l, n, _, i = system_net.airports[id]
+            deck_airports.append({
+                "coords": [n, l], # Lon, Lat
+                "color": [0, 229, 255, 150],
+                "name": n,
+                "code": i,
+                "radius": 15000
+            })
+
+    html_content = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset='UTF-8'>
+        <script src="https://unpkg.com/deck.gl@8.9.30/dist.min.js"></script>
+        <style>
+            body {{ margin: 0; padding: 0; overflow: hidden; background: #000; font-family: sans-serif; }}
+            #tooltip {{
+                position: absolute; z-index: 1; pointer-events: none; display: none;
+                background: rgba(0, 0, 0, 0.9); color: #00f3ff; border: 1px solid #333;
+                padding: 8px; border-radius: 4px; font-size: 10px; text-transform: uppercase;
+            }}
+            #popup {{
+                position: absolute; z-index: 2; display: none;
+                background: rgba(10, 10, 15, 0.95); border: 1px solid #00e5ff;
+                padding: 10px; border-radius: 8px; width: 140px; text-align: center;
+                box-shadow: 0 0 20px rgba(0, 229, 255, 0.3);
+            }}
+            #popup b {{ color: white; display: block; margin-bottom: 5px; font-size: 14px; }}
+            #popup button {{
+                width: 100%; margin: 4px 0; padding: 6px; border: none; cursor: pointer;
+                font-weight: bold; border-radius: 4px; transition: 0.2s;
+            }}
+            .btn-org {{ background: #444; color: white; }}
+            .btn-org:hover {{ background: #666; }}
+            .btn-dst {{ background: #00e5ff; color: black; }}
+            .btn-dst:hover {{ background: #fff; }}
+        </style>
+    </head>
+    <body>
+        <div id="container" style="width: 100vw; height: 100vh;"></div>
+        <div id="tooltip"></div>
+        <div id="popup">
+            <b id="popup-title">CODE</b>
+            <div id="popup-name" style="color:#aaa; font-size:10px; margin-bottom:8px">Name</div>
+            <button class="btn-org" onclick="setOrigin()">FROM HERE</button>
+            <button class="btn-dst" onclick="setDest()">TO HERE</button>
+        </div>
+        <script>
+            // Ensure deck is loaded
+            if (typeof deck === 'undefined') {{
+                alert("Erro ao carregar mapa 3D. Verifique a internet.");
+            }}
+
+            const {{DeckGL, ArcLayer, ScatterplotLayer, TileLayer, BitmapLayer}} = deck;
+            const GlobeView = deck.GlobeView || deck._GlobeView;
+
+            const routesData = {json.dumps(deck_routes)};
+            const airportsData = {json.dumps(deck_airports)};
+            const initialViewState = {json.dumps(view_state)};
+            let selectedAirportCode = null;
+
+            // Earth Texture
+            const earthLayer = new TileLayer({{
+                data: 'https://c.basemaps.cartocdn.com/dark_all/{{z}}/{{x}}/{{y}}.png',
+                minZoom: 0,
+                maxZoom: 19,
+                tileSize: 256,
+                renderSubLayers: props => {{
+                    const {{bbox: {{west, south, east, north}}}} = props.tile;
+                    return new BitmapLayer(props, {{
+                        data: null,
+                        image: props.data,
+                        bounds: [west, south, east, north]
+                    }});
+                }}
+            }});
+
+            const deckgl = new DeckGL({{
+                container: 'container',
+                views: new GlobeView(),
+                initialViewState: initialViewState,
+                controller: true,
+                parameters: {{
+                    cull: true,
+                    depthTest: true
+                }},
+                layers: [
+                    earthLayer,
+                    new ArcLayer({{
+                        id: 'arcs',
+                        data: routesData,
+                        getSourcePosition: d => d.from,
+                        getTargetPosition: d => d.to,
+                        getSourceColor: d => d.color,
+                        getTargetColor: d => d.color,
+                        getWidth: d => d.width,
+                        pickable: true,
+                        onHover: info => updateTooltip(info)
+                    }}),
+                    new ScatterplotLayer({{
+                        id: 'airports',
+                        data: airportsData,
+                        getPosition: d => d.coords,
+                        getRadius: d => d.radius,
+                        getFillColor: d => d.color,
+                        pickable: true,
+                        autoHighlight: true,
+                        highlightColor: [255, 255, 255, 255],
+                        onHover: info => updateTooltip(info),
+                        onClick: info => showPopup(info)
+                    }})
+                ]
+            }});
+
+            function updateTooltip(info) {{
+                const el = document.getElementById('tooltip');
+                const popup = document.getElementById('popup');
+                
+                // Only show tooltip if popup is NOT visible
+                if (info.object && popup.style.display !== 'block') {{
+                    el.innerHTML = info.object.tooltip || info.object.name;
+                    el.style.display = 'block';
+                    el.style.left = info.x + 'px';
+                    el.style.top = info.y + 'px';
+                }} else {{
+                    el.style.display = 'none';
+                }}
+            }}
+
+            function showPopup(info) {{
+                const el = document.getElementById('popup');
+                if (info.object && info.object.code) {{
+                    selectedAirportCode = info.object.code;
+                    document.getElementById('popup-title').innerText = info.object.code;
+                    document.getElementById('popup-name').innerText = info.object.name;
+                    el.style.display = 'block';
+                    el.style.left = info.x + 'px';
+                    el.style.top = info.y + 'px';
+                    // Hide tooltip when popup opens
+                    document.getElementById('tooltip').style.display = 'none';
+                }} else {{
+                    el.style.display = 'none';
+                }}
+            }}
+
+            // Close popup on map click (background)
+            deckgl.setProps({{
+                onClick: (info) => {{
+                    if (!info.object) document.getElementById('popup').style.display = 'none';
+                }}
+            }});
+
+            function setOrigin() {{
+                if(selectedAirportCode) parent.selectAirport(selectedAirportCode, 'origin');
+                document.getElementById('popup').style.display = 'none';
+            }}
+            function setDest() {{
+                if(selectedAirportCode) parent.selectAirport(selectedAirportCode, 'dest');
+                document.getElementById('popup').style.display = 'none';
+            }}
+        </script>
+    </body>
+    </html>
+    """
+
+    if not os.path.exists('web'): os.makedirs('web')
+    
+    import glob
+    for f in glob.glob("web/map_*.html"):
+        try: os.remove(f)
+        except: pass
+        
+    filename = f"map_{random.randint(100000, 999999)}.html"
+    with open(f'web/{filename}', 'w', encoding='utf-8') as f:
+        f.write(html_content)
+        
+    return filename
+
+# --- API EXPOSTA ---
 @eel.expose
-def calcular_rota_interface(origem_iata, destino_iata):
-    origem_iata = origem_iata.upper().strip()
-    destino_iata = destino_iata.upper().strip()
+def check_login(u, p):
+    print(f"Checking login for {u}")
+    return user_manager.verify(u, p)
 
-    if origem_iata not in global_iata_to_id:
-        return {"status": "error", "msg": f"Aeroporto de origem '{origem_iata}' não encontrado."}
-    if destino_iata not in global_iata_to_id:
-        return {"status": "error", "msg": f"Aeroporto de destino '{destino_iata}' não encontrado."}
+@eel.expose
+def init_map(): return create_map([-23.43, -46.47])
 
-    origem_id = global_iata_to_id[origem_iata]
-    destino_id = global_iata_to_id[destino_iata]
-    all_ids = global_aeroportos.keys()
+@eel.expose
+def update_layers(show_main, show_aux, highlight_id=None):
+    global LAST_CALCULATED_ROUTES, LAST_OID
+    if not LAST_CALCULATED_ROUTES: return create_map([-23.43, -46.47])
+    
+    filtered = []
+    for r in LAST_CALCULATED_ROUTES:
+        if r['Route_Rank'] == 1 and show_main: filtered.append(r)
+        elif r['Route_Rank'] > 1 and show_aux: filtered.append(r)
+    
+    center = system_net.airports[LAST_OID][:2] if LAST_OID else [-23.43, -46.47]
+    return create_map(center, filtered, highlight_id)
 
-    # 1. ML Prediction
-    ml_info = "ML não disponível (dados insuficientes)"
-    if global_ml_model:
+@eel.expose
+def get_dashboard_data():
+    s = {"total_trips":0,"total_km":0,"saved_km":0,"saved_time_h":0,"recent_trips":[]}
+    if os.path.exists(LOG_FILE):
         try:
-            o_lat, o_lon = global_aeroportos[origem_id][0], global_aeroportos[origem_id][1]
-            d_lat, d_lon = global_aeroportos[destino_id][0], global_aeroportos[destino_id][1]
-            pred = global_ml_model.predict([[o_lat, o_lon, d_lat, d_lon, 1]])[0]
-            ml_info = f"Estimativa IA (1 escala): {pred:.2f} km"
+            df=pd.read_csv(LOG_FILE)
+            if 'Savings_km' in df.columns: s["saved_km"]=int(df['Savings_km'].sum()); s["saved_time_h"]=int(s["saved_km"]/VELOCIDADE_CRUZEIRO_KMH)
+            s["total_trips"]=len(df); s["total_km"]=int(df['Total_Dist'].sum()); s["recent_trips"]=df.tail(15).iloc[::-1].to_dict('records')
         except: pass
+    return s
 
-    # 2. Calcular Rotas (Lógica Principal)
-    candidatos = []
-    
-    # Rota Principal
-    dist_1, rota_1_ids = dijkstra(global_grafo, origem_id, destino_id, all_ids)
-    r1_data = formatar_dados_rota(origem_id, destino_id, 1, rota_1_ids, dist_1, global_aeroportos, "Melhor Rota")
-    
-    if not r1_data:
-        return {"status": "error", "msg": "Não existe rota conectando estes aeroportos."}
-    
-    candidatos.append(r1_data)
-
-    # Rotas Fakes (Sabotagem)
-    estrategias = []
-    for i in range(len(rota_1_ids) - 1):
-        edge = (rota_1_ids[i], rota_1_ids[i+1])
-        estrategias.append({'edges': {edge}, 'nodes': set(), 'tipo': f"Alternativa {i+1}"})
-    
-    count = 2
-    for est in estrategias:
-        if count > NUMERO_DE_ROTAS_PARA_MOSTRAR: break
-        d, r_ids = dijkstra(global_grafo, origem_id, destino_id, all_ids, forbidden_nodes=est['nodes'], forbidden_edges=est['edges'])
-        if d != float('inf'):
-            data = formatar_dados_rota(origem_id, destino_id, count, r_ids, d, global_aeroportos, est['tipo'])
-            # Evitar duplicatas simples
-            if data and not any(c['Route_IATA'] == data['Route_IATA'] for c in candidatos):
-                candidatos.append(data)
-                count += 1
-    
-    # 3. Gerar Mapa Folium
-    m = folium.Map(location=global_aeroportos[origem_id][:2], zoom_start=3, tiles="CartoDB darkmatter")
-    
-    cores = ['cyan', 'yellow', 'orange', 'magenta', 'red']
-    
-    for i, rota_data in reversed(list(enumerate(candidatos))):
-        r_ids = [int(x) for x in rota_data['Route_IDs'].split(' -> ')]
-        coords = [(global_aeroportos[idx][0], global_aeroportos[idx][1]) for idx in r_ids]
-        
-        cor = cores[i % len(cores)]
-        folium.PolyLine(
-            locations=coords, color=cor, weight=4 if i==0 else 2,
-            opacity=0.9 if i==0 else 0.6,
-            tooltip=f"{rota_data['Route_Type']} ({rota_data['Total_Distance_km']} km)"
-        ).add_to(m)
-        
-        # Marcadores só para a principal
-        if i == 0:
-            folium.Marker(coords[0], popup="Origem", icon=folium.Icon(color='green', icon='plane')).add_to(m)
-            folium.Marker(coords[-1], popup="Destino", icon=folium.Icon(color='red', icon='flag')).add_to(m)
-            for stop_coord in coords[1:-1]:
-                 folium.CircleMarker(stop_coord, radius=3, color='white', fill=True).add_to(m)
-
-    # Salvar mapa na pasta WEB
-    map_path = 'web/generated_map.html'
-    m.save(map_path)
-
-    # Logar CSV (Opcional, simplificado)
+@eel.expose
+def request_route(o, d, chaos):
     try:
-        df_log = pd.DataFrame(candidatos)
-        # Aqui você precisaria adicionar as colunas extras de Lat/Lon para bater com seu formatar_original
-        # Mas para visualização, isso basta.
-    except: pass
+        global LAST_CALCULATED_ROUTES, LAST_OID
+        o, d = o.upper().strip(), d.upper().strip()
+        if o not in system_net.iata_map or d not in system_net.iata_map: 
+            return {"status":"error", "msg":"Aeroporto inválido"}
+        
+        oid, did = system_net.iata_map[o], system_net.iata_map[d]
+        
+        eel.update_progress(10)
+        eel.sleep(0.01)
+        
+        if chaos: system_net.randomize_weather()
+        else: system_net.reset_weights()
+        
+        routes = []
+        eel.update_progress(30)
+        
+        d1, p1 = flight_cpu.run_dijkstra(oid, did)
+        
+        savings = 0
+        if p1:
+            routes.append(flight_cpu.format_route(p1, d1, 1, "Rota Principal"))
+            if chaos:
+                alts=[]
+                att=0
+                total_attempts = 4
+                for i in range(len(p1)-1):
+                    if att>=total_attempts: break
+                    
+                    # Progress update
+                    prog = 30 + int((att / total_attempts) * 50)
+                    eel.update_progress(prog)
+                    eel.sleep(0.01)
+                    
+                    # Original logic: avoid specific edge
+                    da, pa = flight_cpu.run_dijkstra(oid, did, {(p1[i], p1[i+1])})
+                    if pa:
+                        r = flight_cpu.format_route(pa, da, att+2, f"Opção {att+1}")
+                        if r['Route_IATA'] not in [x['Route_IATA'] for x in routes]:
+                            routes.append(r); alts.append(da); att+=1
+                if alts: savings = int(max(0, (sum(alts)/len(alts)) - d1))
 
-    return {
-        "status": "success",
-        "ml_info": ml_info,
-        "rotas": candidatos,
-        "map_url": "generated_map.html"
-    }
+        if not routes: return {"status":"error", "msg":"Sem rota"}
+        
+        eel.update_progress(90)
+        intel_unit.save_learning(o, d, d1, savings)
+        LAST_CALCULATED_ROUTES = routes; LAST_OID = oid
+        
+        map_url = create_map(system_net.airports[oid][:2], routes)
+        eel.update_progress(100)
+        
+        return {"status":"success", "routes":routes, "map_url":map_url, "ai_prediction": "Calculado"}
 
-# --- INICIALIZAÇÃO ---
+    except Exception as e:
+        print(f"Erro no backend: {e}")
+        return {"status":"error", "msg": f"Erro interno: {str(e)}"}
+
 if __name__ == "__main__":
-    print("Inicializando sistema de rotas...")
-    global_aeroportos, global_grafo, global_iata_to_id = load_data_and_graph()
-    
-    if not global_aeroportos:
-        print("ERRO CRÍTICO: Falha ao carregar database.")
-    else:
-        global_ml_model = train_route_model_silent(ARQUIVO_LOG_ROTAS)
-        print("Servidor Eel iniciado. A interface deve abrir em breve...")
-        # Inicia o App. size define o tamanho da janela
-        eel.start('index.html', size=(1200, 800))
+    eel.start('index.html', size=(1200, 800))
