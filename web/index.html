@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sistema de Rotas Aéreas Inteligente</title>
+    <script type="text/javascript" src="/eel.js"></script>
+    <style>
+        body { font-family: 'Segoe UI', sans-serif; margin: 0; padding: 0; display: flex; height: 100vh; background-color: #1e1e1e; color: white; }
+        
+        /* Sidebar (Controles) */
+        #sidebar { width: 300px; background-color: #252526; padding: 20px; box-shadow: 2px 0 5px rgba(0,0,0,0.5); display: flex; flex-direction: column; gap: 15px; z-index: 10; }
+        h2 { margin-top: 0; color: #007acc; font-size: 1.2rem; }
+        
+        .input-group { display: flex; flex-direction: column; }
+        label { font-size: 0.8rem; color: #ccc; margin-bottom: 5px; }
+        input { padding: 10px; background: #333; border: 1px solid #444; color: white; border-radius: 4px; text-transform: uppercase; font-weight: bold; }
+        input:focus { outline: none; border-color: #007acc; }
+        
+        button { padding: 12px; background-color: #007acc; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; transition: 0.2s; margin-top: 10px; }
+        button:hover { background-color: #005f9e; }
+        button:disabled { background-color: #444; cursor: not-allowed; }
+
+        #results { flex-grow: 1; overflow-y: auto; margin-top: 20px; border-top: 1px solid #444; padding-top: 10px; }
+        .route-card { background: #333; padding: 10px; margin-bottom: 10px; border-radius: 4px; border-left: 4px solid #555; font-size: 0.9rem; }
+        .route-card.best { border-left-color: cyan; background: #2d3d3d; }
+        .route-card h3 { margin: 0 0 5px 0; font-size: 1rem; }
+        .route-info { font-size: 0.8rem; color: #aaa; }
+        
+        #ml-info { font-size: 0.8rem; color: #ffd700; margin-bottom: 10px; font-style: italic; }
+
+        /* Área do Mapa */
+        #map-container { flex-grow: 1; position: relative; background: #000; }
+        iframe { width: 100%; height: 100%; border: none; }
+        
+        .loader { border: 4px solid #f3f3f3; border-top: 4px solid #007acc; border-radius: 50%; width: 20px; height: 20px; animation: spin 1s linear infinite; margin: 0 auto; display: none; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+    <div id="sidebar">
+        <h2>✈️ Planejador de Rotas</h2>
+        
+        <div class="input-group">
+            <label>Origem (IATA)</label>
+            <input type="text" id="origem" placeholder="Ex: GRU" maxlength="3">
+        </div>
+        
+        <div class="input-group">
+            <label>Destino (IATA)</label>
+            <input type="text" id="destino" placeholder="Ex: JFK" maxlength="3">
+        </div>
+
+        <button onclick="buscarRota()" id="btn-calc">
+            <span id="btn-text">Calcular Rotas</span>
+            <div class="loader" id="loader"></div>
+        </button>
+
+        <div id="results">
+            <p style="color: #666; text-align: center;">Os resultados aparecerão aqui.</p>
+        </div>
+    </div>
+
+    <div id="map-container">
+        <iframe id="map-frame" src=""></iframe>
+    </div>
+
+    <script>
+        async function buscarRota() {
+            const origem = document.getElementById('origem').value;
+            const destino = document.getElementById('destino').value;
+            const btn = document.getElementById('btn-calc');
+            const loader = document.getElementById('loader');
+            const btnText = document.getElementById('btn-text');
+            const resultsDiv = document.getElementById('results');
+            const mapFrame = document.getElementById('map-frame');
+
+            if(!origem || !destino) {
+                alert("Por favor, preencha origem e destino.");
+                return;
+            }
+
+            // UI Loading State
+            btn.disabled = true;
+            btnText.style.display = 'none';
+            loader.style.display = 'block';
+            resultsDiv.innerHTML = '';
+
+            try {
+                // Chama a função Python
+                const response = await eel.calcular_rota_interface(origem, destino)();
+
+                if (response.status === 'error') {
+                    resultsDiv.innerHTML = `<p style="color: #ff5555;">Erro: ${response.msg}</p>`;
+                } else {
+                    // 1. Exibir Info ML
+                    resultsDiv.innerHTML += `<div id="ml-info">🤖 ${response.ml_info}</div>`;
+
+                    // 2. Listar Rotas
+                    response.rotas.forEach((rota, index) => {
+                        const isBest = index === 0;
+                        const card = document.createElement('div');
+                        card.className = `route-card ${isBest ? 'best' : ''}`;
+                        card.innerHTML = `
+                            <h3 style="color: ${isBest ? 'cyan' : 'white'}">${rota.Route_Type}</h3>
+                            <div class="route-info">
+                                <b>${rota.Total_Distance_km} km</b> • ${rota.Total_Time_fmt}<br>
+                                Escalas: ${rota.Num_Stops}<br>
+                                <small>${rota.Route_IATA}</small>
+                            </div>
+                        `;
+                        resultsDiv.appendChild(card);
+                    });
+
+                    // 3. Atualizar Mapa (Adicionamos timestamp para evitar cache do navegador)
+                    mapFrame.src = `${response.map_url}?t=${new Date().getTime()}`;
+                }
+
+            } catch (e) {
+                console.error(e);
+                resultsDiv.innerHTML = `<p style="color: #ff5555;">Erro crítico de comunicação.</p>`;
+            } finally {
+                // UI Reset State
+                btn.disabled = false;
+                btnText.style.display = 'inline';
+                loader.style.display = 'none';
+            }
+        }
+    </script>
+</body>
+</html>
