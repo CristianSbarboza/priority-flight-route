@@ -1,2 +1,5 @@
 venv
 env
+docs
+route_*
+map_*
